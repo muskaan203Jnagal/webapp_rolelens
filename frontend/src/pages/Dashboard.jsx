@@ -111,12 +111,11 @@ export default function Dashboard() {
         style={{ marginBottom: 36 }}
       >
         <span className="eyebrow">
-          <Sparkles size={12} /> Powered by IBM watsonx.ai
+          <Sparkles size={12} /> Make Smarter Career Decisions
         </span>
         <h1 style={{ fontSize: 34, marginBottom: 10 }}>Decode any job title</h1>
         <p style={{ fontSize: 15.5, maxWidth: 620 }}>
-          "Growth Ninja," "Digital Alchemist," "Rockstar Engineer" — paste it in and see what the role
-          actually is, what it needs, and whether you're a fit.
+          Transform any job title or description into clear insights, skill requirements, salary expectations, and a personalized roadmap for growth.
         </p>
       </motion.div>
 
