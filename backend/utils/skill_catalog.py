@@ -5,4 +5,4 @@ COMMON_SKILLS = [
     "Pandas", "NumPy", "Excel", "Power BI", "Tableau", "Communication", "Leadership",
     "Project Management", "Agile", "Scrum", "REST API", "GraphQL", "Firebase", "Figma",
     "C++", "C#", "Go", "Rust", "Linux", "Data Analysis", "Data Structures", "Algorithms",
-]
+] #new code 27-7-26
