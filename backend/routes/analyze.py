@@ -4,6 +4,7 @@ from flask_login import login_required
 from extensions import limiter
 from utils.security import clean_text, clean_skill_list
 from utils.watsonx import decode_job_title, analyze_match, suggest_roles_for_skills
+from utils.career_data import get_career_path, get_learning_resources
 
 analyze_bp = Blueprint("analyze", __name__, url_prefix="/api/analyze")
 
@@ -40,6 +41,12 @@ def match():
         return jsonify({"error": "No required skills to match against. Decode a job first."}), 400
 
     result = analyze_match(current_app.config, user_skills, normalized_role, required_skills)
+
+    # Static, curated additions - not generated per-request, so nothing here
+    # can be an AI-fabricated fact.
+    result["career_path"] = get_career_path(normalized_role)
+    result["learning_resources"] = get_learning_resources(result.get("missing_skills", []))
+
     return jsonify(result), 200
 
 

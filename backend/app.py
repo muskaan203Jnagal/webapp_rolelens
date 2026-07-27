@@ -1,6 +1,6 @@
 import os
 import logging
-
+from utils.schema_sync import sync_schema
 from flask import Flask, jsonify
 from flask_cors import CORS
 
@@ -75,7 +75,7 @@ def create_app():
 
     with app.app_context():
         db.create_all()
-
+        sync_schema(db)
     return app
 
 

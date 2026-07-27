@@ -1,5 +1,11 @@
 import os
 from datetime import timedelta
+from dotenv import load_dotenv
+
+# Load variables from backend/.env into the process environment. Without this,
+# every os.environ.get() below silently falls back to its default, which is
+# exactly why keys placed in .env were never actually being picked up.
+load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 
 
 class Config:
@@ -31,11 +37,32 @@ class Config:
     MAX_CONTENT_LENGTH = 5 * 1024 * 1024  # 5 MB hard cap, enforced by Flask before the request body is even read
     ALLOWED_RESUME_EXTENSIONS = {"pdf", "docx", "txt"}
 
-    # --- IBM watsonx.ai ---
+    # --- IBM watsonx.ai (primary AI provider) ---
     WATSONX_API_KEY = os.environ.get("WATSONX_API_KEY", "")
     WATSONX_PROJECT_ID = os.environ.get("WATSONX_PROJECT_ID", "")
     WATSONX_URL = os.environ.get("WATSONX_URL", "https://us-south.ml.cloud.ibm.com")
     WATSONX_MODEL_ID = os.environ.get("WATSONX_MODEL_ID", "ibm/granite-13b-instruct-v2")
 
+    # --- Google Gemini (free-tier alternative AI provider) ---
+    # Get a free key with no credit card at https://aistudio.google.com/apikey
+    # Used automatically only if watsonx isn't configured, so the app still
+    # tries watsonx first (matches the original IBM SkillsBuild brief) and
+    # only reaches for Gemini as a working fallback.
+    GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+    GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-flash-latest")
+
     # --- Rate limiting ---
     RATELIMIT_STORAGE_URI = os.environ.get("RATELIMIT_STORAGE_URI", "memory://")
+
+    # --- Frontend URL (used to build password-reset links) ---
+    FRONTEND_URL = os.environ.get("FRONTEND_URL", "http://localhost:5173")
+
+    # --- Optional outbound email (password reset) ---
+    # Leave blank to run in dev mode: reset links are returned directly in the
+    # API response instead of being emailed, so the flow still works without
+    # any SMTP setup.
+    MAIL_SERVER = os.environ.get("MAIL_SERVER", "")
+    MAIL_PORT = int(os.environ.get("MAIL_PORT", "587"))
+    MAIL_USERNAME = os.environ.get("MAIL_USERNAME", "")
+    MAIL_PASSWORD = os.environ.get("MAIL_PASSWORD", "")
+    MAIL_FROM = os.environ.get("MAIL_FROM", "RoleLens <no-reply@rolelens.app>")

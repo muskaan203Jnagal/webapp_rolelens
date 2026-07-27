@@ -1,5 +1,6 @@
 import io
 import json
+from collections import Counter
 
 from flask import Blueprint, request, jsonify, send_file
 from flask_login import login_required, current_user
@@ -14,6 +15,50 @@ history_bp = Blueprint("history", __name__, url_prefix="/api/history")
 # Sane cap so one account can't grow the table unbounded; oldest record is
 # dropped once a user hits this so the feature stays maintenance-free.
 MAX_HISTORY_PER_USER = 200
+
+
+@history_bp.get("/insights")
+@login_required
+def history_insights():
+    """Stats computed purely from this user's own saved analyses - nothing
+    here is generated or estimated, it's arithmetic over real records."""
+    records = Analysis.query.filter_by(user_id=current_user.id).all()
+    total = len(records)
+
+    if total == 0:
+        return (
+            jsonify(
+                {
+                    "total_analyses": 0,
+                    "average_match": 0,
+                    "top_missing_skills": [],
+                    "recommendation_breakdown": {},
+                }
+            ),
+            200,
+        )
+
+    average_match = round(sum(r.match_percentage for r in records) / total)
+
+    missing_counter = Counter()
+    for r in records:
+        for skill in json.loads(r.missing_skills or "[]"):
+            missing_counter[skill] += 1
+    top_missing_skills = [{"skill": s, "count": c} for s, c in missing_counter.most_common(5)]
+
+    recommendation_breakdown = dict(Counter(r.recommendation for r in records))
+
+    return (
+        jsonify(
+            {
+                "total_analyses": total,
+                "average_match": average_match,
+                "top_missing_skills": top_missing_skills,
+                "recommendation_breakdown": recommendation_breakdown,
+            }
+        ),
+        200,
+    )
 
 
 @history_bp.post("")
@@ -37,6 +82,23 @@ def save_analysis():
     reason = clean_text(str(match.get("reason", "")), max_len=500)
     matched_skills = clean_skill_list(match.get("matched_skills", []))
     missing_skills = clean_skill_list(match.get("missing_skills", []))
+    career_path = [clean_text(str(s), max_len=100) for s in (match.get("career_path") or [])][:10]
+    learning_resources_raw = match.get("learning_resources") or []
+    learning_resources = []
+    for item in learning_resources_raw[:10]:
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("url", ""))
+        if not url.startswith("http"):
+            continue  # only ever store links that look like real URLs
+        learning_resources.append(
+            {
+                "skill": clean_text(str(item.get("skill", "")), max_len=60),
+                "title": clean_text(str(item.get("title", "")), max_len=120),
+                "platform": clean_text(str(item.get("platform", "")), max_len=60),
+                "url": url[:500],
+            }
+        )
 
     if not job_title or not normalized_role or not isinstance(match_percentage, int):
         return jsonify({"error": "Incomplete analysis data."}), 400
@@ -61,6 +123,8 @@ def save_analysis():
         recommendation=recommendation,
         confidence=confidence,
         reason=reason,
+        career_path=json.dumps(career_path),
+        learning_resources=json.dumps(learning_resources),
     )
     db.session.add(record)
     db.session.commit()

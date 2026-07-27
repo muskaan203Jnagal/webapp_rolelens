@@ -5,8 +5,16 @@ from extensions import limiter
 from utils.security import clean_skill_list, allowed_resume_extension
 from utils.resume_parser import extract_text
 from utils.watsonx import extract_skills_from_text
+from utils.skill_catalog import COMMON_SKILLS
 
 skills_bp = Blueprint("skills", __name__, url_prefix="/api/skills")
+
+
+@skills_bp.get("/catalog")
+def skill_catalog():
+    """Static reference list used for client-side autocomplete - no user data,
+    safe to serve without auth."""
+    return jsonify({"skills": COMMON_SKILLS}), 200
 
 
 @skills_bp.post("/from-resume")

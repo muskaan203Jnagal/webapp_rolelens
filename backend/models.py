@@ -43,6 +43,8 @@ class Analysis(db.Model):
     recommendation = db.Column(db.String(50), nullable=False)
     confidence = db.Column(db.String(20), nullable=False)
     reason = db.Column(db.Text, nullable=False, default="")
+    career_path = db.Column(db.Text, nullable=False, default="[]")  # JSON-encoded list
+    learning_resources = db.Column(db.Text, nullable=False, default="[]")  # JSON-encoded list
 
     created_at = db.Column(db.DateTime, default=datetime.utcnow, index=True)
 
@@ -68,6 +70,23 @@ class Analysis(db.Model):
                 "matched_skills": json.loads(self.matched_skills or "[]"),
                 "missing_skills": json.loads(self.missing_skills or "[]"),
                 "reason": self.reason,
+                "career_path": json.loads(self.career_path or "[]"),
+                "learning_resources": json.loads(self.learning_resources or "[]"),
             }
         )
         return data
+
+
+class PasswordResetToken(db.Model):
+    """A single-use, expiring token for resetting a forgotten password. We
+    store a hash of the token (not the token itself) so a database leak alone
+    can't be used to reset accounts."""
+
+    __tablename__ = "password_reset_tokens"
+
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False, index=True)
+    token_hash = db.Column(db.String(64), unique=True, nullable=False, index=True)
+    expires_at = db.Column(db.DateTime, nullable=False)
+    used = db.Column(db.Boolean, default=False, nullable=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)

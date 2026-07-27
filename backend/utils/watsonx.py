@@ -1,16 +1,21 @@
 """
-Thin wrapper around IBM watsonx.ai's text generation endpoint.
+AI provider layer for RoleLens.
 
-If WATSONX_API_KEY / WATSONX_PROJECT_ID are not configured (or the live call
-fails for any reason), every function below falls back to a rule-based mock
-so the app keeps working end-to-end without credentials.
+Tries IBM watsonx.ai first (the project's primary provider), falls back to
+Google Gemini, and finally falls back to a deterministic rule-based mock -
+so every function here always returns a usable result, regardless of
+credentials, quota, or network conditions.
 """
 import json
 import re
+import logging
 import requests
 
-_IAM_TOKEN_URL = "https://iam.cloud.ibm.com/identity/token"
+from utils.skill_matching import score_match as _score_match
 
+log = logging.getLogger("rolelens.ai")
+
+_IAM_TOKEN_URL = "https://iam.cloud.ibm.com/identity/token"
 _token_cache = {"token": None, "exp": 0}
 
 
@@ -33,9 +38,16 @@ def _get_iam_token(api_key: str) -> str:
     return _token_cache["token"]
 
 
-def is_configured(config) -> bool:
-    """config is Flask's app.config (dict-like)."""
+def is_watsonx_configured(config) -> bool:
     return bool(config.get("WATSONX_API_KEY") and config.get("WATSONX_PROJECT_ID"))
+
+
+def is_gemini_configured(config) -> bool:
+    return bool(config.get("GEMINI_API_KEY"))
+
+
+def is_configured(config) -> bool:
+    return is_watsonx_configured(config) or is_gemini_configured(config)
 
 
 def _call_watsonx(config, prompt: str, max_tokens: int = 400) -> str:
@@ -43,11 +55,7 @@ def _call_watsonx(config, prompt: str, max_tokens: int = 400) -> str:
     url = f"{config['WATSONX_URL']}/ml/v1/text/generation?version=2023-05-29"
     body = {
         "input": prompt,
-        "parameters": {
-            "decoding_method": "greedy",
-            "max_new_tokens": max_tokens,
-            "repetition_penalty": 1.1,
-        },
+        "parameters": {"decoding_method": "greedy", "max_new_tokens": max_tokens, "repetition_penalty": 1.1},
         "model_id": config["WATSONX_MODEL_ID"],
         "project_id": config["WATSONX_PROJECT_ID"],
     }
@@ -58,23 +66,115 @@ def _call_watsonx(config, prompt: str, max_tokens: int = 400) -> str:
         timeout=20,
     )
     resp.raise_for_status()
-    data = resp.json()
-    return data["results"][0]["generated_text"]
+    return resp.json()["results"][0]["generated_text"]
 
 
-def _extract_json(text: str) -> dict | None:
-    match = re.search(r"\{.*\}", text, re.DOTALL)
-    if not match:
-        return None
+def _call_gemini(config, prompt: str, max_tokens: int = 400) -> str:
+    model = config.get("GEMINI_MODEL", "gemini-flash-latest")
     try:
-        return json.loads(match.group(0))
+        return _call_gemini_model(config, model, prompt, max_tokens)
+    except requests.HTTPError as e:
+        if e.response is not None and e.response.status_code == 404 and model != "gemini-flash-latest":
+            log.warning("Gemini model %r not found for this key, retrying with gemini-flash-latest", model)
+            return _call_gemini_model(config, "gemini-flash-latest", prompt, max_tokens)
+        raise
+
+
+def _call_gemini_model(config, model: str, prompt: str, max_tokens: int) -> str:
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    body = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"maxOutputTokens": max_tokens, "temperature": 0.3},
+    }
+    resp = requests.post(
+        url,
+        headers={"Content-Type": "application/json", "x-goog-api-key": config["GEMINI_API_KEY"]},
+        json=body,
+        timeout=20,
+    )
+    resp.raise_for_status()
+    return resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+
+
+def _call_ai(config, prompt: str, max_tokens: int = 400) -> str:
+    if is_watsonx_configured(config):
+        try:
+            return _call_watsonx(config, prompt, max_tokens)
+        except Exception:
+            if not is_gemini_configured(config):
+                raise
+    return _call_gemini(config, prompt, max_tokens)
+
+
+def _salvage(text: str, open_char: str, close_char: str):
+    start = text.find(open_char)
+    if start == -1:
+        return None
+    partial = text[start:]
+
+    in_string, escape = False, False
+    stack = []
+    last_safe_comma = -1
+    for i, ch in enumerate(partial):
+        if escape:
+            escape = False
+            continue
+        if ch == "\\" and in_string:
+            escape = True
+            continue
+        if ch == '"':
+            in_string = not in_string
+            continue
+        if in_string:
+            continue
+        if ch in "{[":
+            stack.append(ch)
+        elif ch in "}]":
+            if stack:
+                stack.pop()
+        elif ch == "," and stack:
+            last_safe_comma = i
+
+    if last_safe_comma == -1:
+        return None
+
+    closing = "".join("]" if b == "[" else "}" for b in reversed(stack))
+    candidate = partial[:last_safe_comma] + closing
+    try:
+        return json.loads(candidate)
     except json.JSONDecodeError:
         return None
 
 
-# ---------------------------------------------------------------------------
-# Public functions - each tries watsonx first, then falls back to a mock.
-# ---------------------------------------------------------------------------
+def _extract_json(text: str):
+    match = re.search(r"\{.*\}", text, re.DOTALL)
+    if match:
+        try:
+            return json.loads(match.group(0))
+        except json.JSONDecodeError:
+            pass
+    return _salvage(text, "{", "}")
+
+
+def _extract_json_array(text: str):
+    match = re.search(r"\[.*\]", text, re.DOTALL)
+    if match:
+        try:
+            return json.loads(match.group(0))
+        except json.JSONDecodeError:
+            pass
+    return _salvage(text, "[", "]")
+
+
+def _looks_like_valid_reason(text: str, missing_skills: list) -> bool:
+    if not text or len(text) < 12 or " " not in text.strip():
+        return False
+    stripped = text.lower().strip(" .!\"'")
+    missing_joined = ", ".join(s.lower() for s in missing_skills).strip()
+    if missing_joined and stripped == missing_joined:
+        return False
+    return True
+
 
 def extract_skills_from_text(config, resume_text: str) -> list:
     if is_configured(config):
@@ -82,17 +182,17 @@ def extract_skills_from_text(config, resume_text: str) -> list:
             prompt = (
                 "Extract a flat JSON array of professional skills (tools, languages, "
                 "frameworks, soft skills) mentioned in this resume text. "
-                "Respond with ONLY a JSON array of strings, nothing else.\n\nResume:\n"
+                "Respond with ONLY a single-line, compact JSON array of strings (no markdown, "
+                "no line breaks, no pretty-printing, nothing else).\n\nResume:\n"
                 f"{resume_text[:4000]}"
             )
-            raw = _call_watsonx(config, prompt, max_tokens=300)
-            match = re.search(r"\[.*\]", raw, re.DOTALL)
-            if match:
-                skills = json.loads(match.group(0))
-                if isinstance(skills, list):
-                    return [str(s).strip() for s in skills if str(s).strip()][:40]
-        except Exception:
-            pass  # fall through to mock
+            raw = _call_ai(config, prompt, max_tokens=600)
+            skills = _extract_json_array(raw)
+            if isinstance(skills, list):
+                return [str(s).strip() for s in skills if str(s).strip()][:40]
+            log.warning("AI skill extraction returned an unparseable response, falling back to mock. Raw: %r", raw[:300])
+        except Exception as e:
+            log.warning("AI skill extraction failed (%s), falling back to mock", e)
 
     return _mock_extract_skills(resume_text)
 
@@ -102,24 +202,25 @@ def decode_job_title(config, job_title: str, job_description: str) -> dict:
         try:
             prompt = (
                 "You decode confusing or inflated job titles for job seekers. "
-                "Given a job title and description, respond with ONLY this JSON shape:\n"
-                '{"normalized_role": "...", "plain_explanation": "...", "required_skills": ["..."]}\n\n'
+                "Given a job title and description, respond with ONLY this compact, single-line "
+                'JSON shape (no markdown, no line breaks): {"normalized_role": "...", '
+                '"required_skills": ["...", "..."], "plain_explanation": "one or two sentences max"}\n\n'
                 f"Job title: {job_title}\nJob description: {job_description[:3000]}"
             )
-            raw = _call_watsonx(config, prompt, max_tokens=400)
+            raw = _call_ai(config, prompt, max_tokens=900)
             parsed = _extract_json(raw)
             if parsed and "normalized_role" in parsed:
+                parsed.setdefault("plain_explanation", "")
                 parsed["required_skills"] = [str(s) for s in parsed.get("required_skills", [])][:20]
                 return parsed
-        except Exception:
-            pass
+            log.warning("AI job decode returned an unparseable response, falling back to mock. Raw: %r", raw[:300])
+        except Exception as e:
+            log.warning("AI job decode failed (%s), falling back to mock", e)
 
     return _mock_decode_job_title(job_title, job_description)
 
 
 def analyze_match(config, user_skills: list, normalized_role: str, required_skills: list) -> dict:
-    # Match scoring is deterministic (not left to the LLM) so results are stable,
-    # explainable, and reproducible - the AI is used for language, not the number.
     score, matched, missing = _score_match(user_skills, required_skills)
     recommendation, confidence, reason = _rule_based_verdict(score, matched, missing, required_skills)
 
@@ -132,11 +233,14 @@ def analyze_match(config, user_skills: list, normalized_role: str, required_skil
                 f"Missing: {', '.join(missing[:10]) or 'nothing significant'}. "
                 "Respond with ONLY the sentence, no preamble."
             )
-            raw = _call_watsonx(config, prompt, max_tokens=80).strip()
-            if raw:
-                reason = raw.split("\n")[0].strip().strip('"')
-        except Exception:
-            pass
+            raw = _call_ai(config, prompt, max_tokens=80).strip()
+            candidate = raw.split("\n")[0].strip().strip('"')
+            if _looks_like_valid_reason(candidate, missing):
+                reason = candidate
+            else:
+                log.warning("AI reason failed validation, using rule-based reason. Raw: %r", raw[:200])
+        except Exception as e:
+            log.warning("AI reason generation failed (%s), using rule-based reason", e)
 
     return {
         "match_percentage": score,
@@ -149,35 +253,49 @@ def analyze_match(config, user_skills: list, normalized_role: str, required_skil
 
 
 def suggest_roles_for_skills(config, user_skills: list) -> list:
-    catalog = _ROLE_CATALOG
-    scored = []
-    for role in catalog:
-        score, matched, _ = _score_match(user_skills, role["skills"])
-        if score > 0:
-            pretty_matched = [s.upper() if s.lower() in ("sql", "aws", "gcp") else s.title() for s in matched]
-            scored.append({"role": role["name"], "match_percentage": score, "matched_skills": pretty_matched})
-    scored.sort(key=lambda r: r["match_percentage"], reverse=True)
-    return scored[:5]
+    if is_configured(config):
+        try:
+            prompt = (
+                "A person has these skills: " + ", ".join(user_skills[:25]) + ". "
+                "Suggest 5 real-world job roles (from ANY industry - not just tech - "
+                "e.g. could be marketing, healthcare, finance, education, sales, design, etc., "
+                "whichever genuinely fit) that this skillset suits well. "
+                "Respond with ONLY a compact, single-line JSON array, no markdown, no line breaks, "
+                'no preamble, in this exact shape: [{"role": "...", "required_skills": ["...", "..."]}, ...]'
+            )
+            raw = _call_ai(config, prompt, max_tokens=700)
+            roles = _extract_json_array(raw)
+            if isinstance(roles, list):
+                scored = []
+                for entry in roles[:5]:
+                    if not isinstance(entry, dict):
+                        log.warning("Skipping malformed role suggestion entry: %r", entry)
+                        continue
+                    role_name = str(entry.get("role", "")).strip()
+                    required = [str(s).strip() for s in entry.get("required_skills", []) if str(s).strip()]
+                    if not role_name or not required:
+                        continue
+                    score, matched, _ = _score_match(user_skills, required)
+                    scored.append({"role": role_name, "match_percentage": score, "matched_skills": matched})
+                if scored:
+                    scored.sort(key=lambda r: r["match_percentage"], reverse=True)
+                    return scored[:5]
+                log.warning("AI role suggestions had no usable entries, falling back to static catalog")
+        except Exception as e:
+            log.warning("AI role suggestion failed (%s), falling back to static catalog", e)
+
+    return _mock_suggest_roles(user_skills)
 
 
-# ---------------------------------------------------------------------------
-# Mock / rule-based implementations (no external calls)
-# ---------------------------------------------------------------------------
+from utils.skill_catalog import COMMON_SKILLS as _COMMON_SKILLS_TITLED
 
-_COMMON_SKILLS = [
-    "python", "java", "javascript", "typescript", "react", "node.js", "flask", "django",
-    "sql", "mysql", "postgresql", "mongodb", "aws", "azure", "gcp", "docker", "kubernetes",
-    "git", "html", "css", "machine learning", "deep learning", "tensorflow", "pytorch",
-    "pandas", "numpy", "excel", "power bi", "tableau", "communication", "leadership",
-    "project management", "agile", "scrum", "rest api", "graphql", "firebase", "figma",
-    "c++", "c#", "go", "rust", "linux", "data analysis", "data structures", "algorithms",
-]
+_COMMON_SKILLS = [s.lower() for s in _COMMON_SKILLS_TITLED]
 
 
 def _mock_extract_skills(resume_text: str) -> list:
     text_lower = resume_text.lower()
     found = [skill for skill in _COMMON_SKILLS if skill in text_lower]
-    return [s.title() if s.islower() and " " not in s else s.title() for s in found][:25]
+    return [s.title() for s in found][:25]
 
 
 _TITLE_KEYWORDS = {
@@ -215,25 +333,7 @@ def _mock_decode_job_title(job_title: str, job_description: str) -> dict:
         f"work usually centers on the skills listed below."
     )
 
-    return {
-        "normalized_role": normalized_role,
-        "plain_explanation": explanation,
-        "required_skills": required_skills,
-    }
-
-
-def _score_match(user_skills: list, required_skills: list):
-    if not required_skills:
-        return 0, [], []
-    user_set_lower = {s.lower() for s in user_skills}
-    matched, missing = [], []
-    for skill in required_skills:
-        if skill.lower() in user_set_lower:
-            matched.append(skill)
-        else:
-            missing.append(skill)
-    score = round((len(matched) / len(required_skills)) * 100) if required_skills else 0
-    return score, matched, missing
+    return {"normalized_role": normalized_role, "plain_explanation": explanation, "required_skills": required_skills}
 
 
 def _rule_based_verdict(score, matched, missing, required_skills):
@@ -247,6 +347,17 @@ def _rule_based_verdict(score, matched, missing, required_skills):
         recommendation, confidence = "Skip for now", "High" if score <= 15 else "Medium"
         reason = f"Only {len(matched)} of {len(required_skills)} required skills match - focus on {', '.join(missing[:2]) or 'core skills'} first."
     return recommendation, confidence, reason
+
+
+def _mock_suggest_roles(user_skills: list) -> list:
+    scored = []
+    for role in _ROLE_CATALOG:
+        score, matched, _ = _score_match(user_skills, role["skills"])
+        if score > 0:
+            pretty_matched = [s.upper() if s.lower() in ("sql", "aws", "gcp") else s.title() for s in matched]
+            scored.append({"role": role["name"], "match_percentage": score, "matched_skills": pretty_matched})
+    scored.sort(key=lambda r: r["match_percentage"], reverse=True)
+    return scored[:5]
 
 
 _ROLE_CATALOG = [
