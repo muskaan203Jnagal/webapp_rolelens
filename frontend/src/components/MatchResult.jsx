@@ -1,5 +1,5 @@
 import { motion } from "framer-motion";
-import { CheckCircle2, XCircle, TrendingUp, Gauge } from "lucide-react";
+import { CheckCircle2, XCircle, TrendingUp, Gauge, Milestone, GraduationCap, ExternalLink } from "lucide-react";
 
 const TONE = {
   green: { color: "var(--green)", badge: "badge-green" },
@@ -151,6 +151,80 @@ export default function MatchResult({ decoded, match }) {
               <span key={s} className="tag" style={{ borderColor: "var(--red)", color: "var(--red)" }}>
                 {s}
               </span>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {match.career_path?.length > 0 && (
+        <div style={{ marginTop: 24, paddingTop: 20, borderTop: "1px solid var(--border)" }}>
+          <span className="label" style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 14 }}>
+            <Milestone size={13} /> Typical career path
+          </span>
+          <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 0 }}>
+            {match.career_path.map((stage, i) => (
+              <div key={stage} style={{ display: "flex", alignItems: "center" }}>
+                <span
+                  style={{
+                    background: i === 1 ? "var(--accent-soft)" : "var(--surface-2)",
+                    border: `1px solid ${i === 1 ? "var(--accent)" : "var(--border)"}`,
+                    color: i === 1 ? "var(--accent-2)" : "var(--text-dim)",
+                    borderRadius: 999,
+                    padding: "7px 14px",
+                    fontSize: 13,
+                    fontWeight: i === 1 ? 600 : 500,
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  {stage}
+                </span>
+                {i < match.career_path.length - 1 && (
+                  <span style={{ width: 22, height: 1, background: "var(--border)", margin: "0 4px" }} />
+                )}
+              </div>
+            ))}
+          </div>
+          <p style={{ fontSize: 12, marginTop: 10, color: "var(--text-faint)" }}>
+            A typical progression for this role — not a guarantee, just a common pattern to plan around.
+          </p>
+        </div>
+      )}
+
+      {match.learning_resources?.length > 0 && (
+        <div style={{ marginTop: 20 }}>
+          <span className="label" style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 12 }}>
+            <GraduationCap size={13} /> Learning resources for your skill gaps
+          </span>
+          <div style={{ display: "grid", gap: 8 }}>
+            {match.learning_resources.map((res, i) => (
+              <a
+                key={`${res.skill}-${i}`}
+                href={res.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  background: "var(--surface-2)",
+                  border: "1px solid var(--border)",
+                  borderRadius: "var(--radius-sm)",
+                  padding: "12px 14px",
+                  textDecoration: "none",
+                  transition: "border-color 0.15s ease",
+                }}
+                onMouseEnter={(e) => (e.currentTarget.style.borderColor = "var(--accent)")}
+                onMouseLeave={(e) => (e.currentTarget.style.borderColor = "var(--border)")}
+              >
+                <div>
+                  <p style={{ fontSize: 14, color: "var(--text)", fontWeight: 500 }}>{res.title}</p>
+                  <p style={{ fontSize: 12, marginTop: 2 }}>
+                    {res.platform} · for {res.skill}
+                  </p>
+                </div>
+                <ExternalLink size={15} color="var(--text-faint)" style={{ flexShrink: 0 }} />
+              </a>
             ))}
           </div>
         </div>

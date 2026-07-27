@@ -134,6 +134,8 @@ export default function History() {
                     recommendation: detail.recommendation,
                     confidence: detail.confidence,
                     reason: detail.reason,
+                    career_path: detail.career_path,
+                    learning_resources: detail.learning_resources,
                   }}
                 />
                 <div style={{ display: "flex", gap: 10, marginTop: 20 }}>

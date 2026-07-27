@@ -1,11 +1,13 @@
 import { useState, useRef, useEffect } from "react";
 import { Link, NavLink, useNavigate } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
-import { LogOut, ChevronDown, User, History as HistoryIcon } from "lucide-react";
+import { LogOut, ChevronDown, User, History as HistoryIcon, LayoutDashboard, Sun, Moon } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
+import { useTheme } from "../context/ThemeContext";
 
 export default function Navbar() {
   const { user, logout } = useAuth();
+  const { theme, toggleTheme } = useTheme();
   const navigate = useNavigate();
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef(null);
@@ -36,7 +38,7 @@ export default function Navbar() {
         borderBottom: "1px solid var(--border)",
         position: "sticky",
         top: 0,
-        background: "rgba(15,17,22,0.85)",
+        background: "var(--header-bg)",
         backdropFilter: "blur(10px)",
         zIndex: 20,
       }}
@@ -52,8 +54,47 @@ export default function Navbar() {
           </span>
         </Link>
 
-        {user && (
+        <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
+          <button
+            type="button"
+            onClick={toggleTheme}
+            aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              width: 36,
+              height: 36,
+              borderRadius: "50%",
+              background: "var(--surface-2)",
+              border: "1px solid var(--border)",
+              color: "var(--text-dim)",
+              cursor: "pointer",
+              flexShrink: 0,
+            }}
+          >
+            {theme === "dark" ? <Sun size={16} /> : <Moon size={16} />}
+          </button>
+
+          {user && (
           <div style={{ display: "flex", alignItems: "center", gap: 18 }}>
+            <NavLink
+              to="/"
+              end
+              style={({ isActive }) => ({
+                display: "flex",
+                alignItems: "center",
+                gap: 7,
+                fontSize: 14,
+                fontWeight: 500,
+                color: isActive ? "var(--accent-2)" : "var(--text-dim)",
+                textDecoration: "none",
+              })}
+            >
+              <LayoutDashboard size={16} />
+              <span className="hide-mobile">Dashboard</span>
+            </NavLink>
+
             <NavLink
               to="/history"
               style={({ isActive }) => ({
@@ -69,6 +110,24 @@ export default function Navbar() {
               <HistoryIcon size={16} />
               <span className="hide-mobile">History</span>
             </NavLink>
+
+            <span
+              className="hide-mobile"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 4,
+                fontSize: 11,
+                color: "var(--text-faint)",
+                fontFamily: "var(--font-mono)",
+                border: "1px solid var(--border)",
+                borderRadius: 5,
+                padding: "3px 7px",
+              }}
+              title="Open command palette"
+            >
+              {navigator.platform?.toUpperCase().includes("MAC") ? "⌘" : "Ctrl"}+K
+            </span>
 
             <div ref={menuRef} style={{ position: "relative" }}>
             <button
@@ -170,7 +229,8 @@ export default function Navbar() {
             </AnimatePresence>
             </div>
           </div>
-        )}
+          )}
+        </div>
       </div>
     </header>
   );
