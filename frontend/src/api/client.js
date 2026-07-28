@@ -1,7 +1,14 @@
 import axios from "axios";
 
+// In production, VITE_API_URL points at the deployed backend (e.g.
+// https://webapp-rolelens.onrender.com). Locally, it's unset, so we fall
+// back to the "/api" path that Vite's dev server proxies to localhost:5000.
+const baseURL = import.meta.env.VITE_API_URL
+  ? `${import.meta.env.VITE_API_URL}/api`
+  : "/api";
+
 const client = axios.create({
-  baseURL: "/api",
+  baseURL,
   withCredentials: true, // send/receive the session cookie
   timeout: 20000,
 });
