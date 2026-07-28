@@ -25,7 +25,11 @@ class Config:
     # --- Sessions / Auth ---
     PERMANENT_SESSION_LIFETIME = timedelta(days=7)
     SESSION_COOKIE_HTTPONLY = True
-    SESSION_COOKIE_SAMESITE = "Lax"
+    # "Lax" works fine when frontend and backend share a domain. When they're
+    # deployed on two different domains (e.g. two separate Render services),
+    # the browser treats requests between them as cross-site, so this must be
+    # "None" - and SameSite=None requires SESSION_COOKIE_SECURE to be true.
+    SESSION_COOKIE_SAMESITE = os.environ.get("SESSION_COOKIE_SAMESITE", "Lax")
     # Set SESSION_COOKIE_SECURE=true in production (requires HTTPS)
     SESSION_COOKIE_SECURE = os.environ.get("SESSION_COOKIE_SECURE", "false").lower() == "true"
 
