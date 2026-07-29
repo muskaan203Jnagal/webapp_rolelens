@@ -12,7 +12,48 @@ Each key maps to a set of strings that should all be treated as satisfying
 one another. Add to this table over time as more mismatches like the
 Git / Version Control case turn up - it's intentionally a living list, not
 an attempt at a complete taxonomy.
+
+COMPOUND-PHRASE BUG FIX (found in production testing)
+---------------------------------------------------------------------------
+Two AI calls can describe the exact same underlying skills with different
+granularity: decode_job_title() might return a required skill as one
+combined phrase ("Patient Assessment & Care Planning"), while
+extract_skills_from_text() - parsing a resume mentioning the same phrase -
+often returns it already split into separate atomic skills
+("Patient Assessment", "Care Planning"). Plain exact/alias matching treats
+these as two unrelated, unmatched skills, which tanked a real test case from
+an expected near-100% match down to 17%.
+
+_normalize_phrase() below splits any phrase on common connectors ("&", "/",
+",", "and") into a set of lowercase atomic tokens, so a compound requirement
+and its already-split components resolve to overlapping sets. This is a
+second, independent check - not a replacement for the alias table above -
+and only kicks in when neither exact match nor the alias table already found
+a hit, so a genuine mismatch still scores as a mismatch.
 """
+
+import re
+
+# Splits on &, /, commas, and the word "and" (case-insensitive), each
+# optionally surrounded by whitespace - e.g. "A & B", "A/B", "A, B", "A and B".
+_CONNECTOR_RE = re.compile(r"\s*(?:&|/|,|\band\b)\s*", flags=re.IGNORECASE)
+
+
+def _normalize_phrase(skill: str) -> set:
+    """Splits a compound skill phrase into a set of lowercase atomic tokens.
+    'Patient Assessment & Care Planning' -> {'patient assessment', 'care planning'}
+    'Patient Assessment'                 -> {'patient assessment'}
+    """
+    parts = _CONNECTOR_RE.split(skill.strip())
+    return {p.strip().lower() for p in parts if p.strip()}
+
+
+def _phrases_overlap(a: str, b: str) -> bool:
+    """True if a and b share at least one atomic sub-skill once both are
+    split on connectors - handles compound-vs-atomic in either direction,
+    and compound-vs-compound with partial overlap."""
+    set_a, set_b = _normalize_phrase(a), _normalize_phrase(b)
+    return bool(set_a & set_b)
 
 _ALIAS_GROUPS = [
     {"version control", "git", "github", "gitlab"},
@@ -50,12 +91,16 @@ for group in _ALIAS_GROUPS:
 
 
 def skills_equivalent(a: str, b: str) -> bool:
-    """True if a and b are the same skill, or known aliases of each other."""
+    """True if a and b are the same skill, known aliases of each other, or
+    share an atomic sub-skill once compound phrases are split (see the
+    compound-phrase bug fix note above)."""
     a_l, b_l = a.lower().strip(), b.lower().strip()
     if a_l == b_l:
         return True
     group = _ALIAS_LOOKUP.get(a_l)
-    return bool(group and b_l in group)
+    if group and b_l in group:
+        return True
+    return _phrases_overlap(a_l, b_l)
 
 
 def score_match(user_skills: list, required_skills: list):

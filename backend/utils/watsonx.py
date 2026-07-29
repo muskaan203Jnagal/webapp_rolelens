@@ -69,22 +69,40 @@ def _call_watsonx(config, prompt: str, max_tokens: int = 400) -> str:
     return resp.json()["results"][0]["generated_text"]
 
 
-def _call_gemini(config, prompt: str, max_tokens: int = 400) -> str:
+def _call_gemini(config, prompt: str, max_tokens: int = 400, response_schema: dict = None,
+                  temperature: float = 0.3) -> str:
     model = config.get("GEMINI_MODEL", "gemini-flash-latest")
     try:
-        return _call_gemini_model(config, model, prompt, max_tokens)
+        return _call_gemini_model(config, model, prompt, max_tokens, response_schema, temperature)
     except requests.HTTPError as e:
         if e.response is not None and e.response.status_code == 404 and model != "gemini-flash-latest":
             log.warning("Gemini model %r not found for this key, retrying with gemini-flash-latest", model)
-            return _call_gemini_model(config, "gemini-flash-latest", prompt, max_tokens)
+            return _call_gemini_model(config, "gemini-flash-latest", prompt, max_tokens, response_schema, temperature)
         raise
 
 
-def _call_gemini_model(config, model: str, prompt: str, max_tokens: int) -> str:
+def _call_gemini_model(config, model: str, prompt: str, max_tokens: int,
+                        response_schema: dict = None, temperature: float = 0.3) -> str:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+
+    generation_config = {
+        "maxOutputTokens": max_tokens,
+        "temperature": temperature,
+    }
+
+    # Structured output: instead of only *asking* the model to return JSON
+    # (which it can and does ignore under load - see the bulleted-list bug in
+    # watsonx_patch_notes.py), response_schema makes the Gemini API itself
+    # constrain generation to valid JSON matching this exact shape. This
+    # removes an entire class of "model ignored formatting instructions"
+    # failures at the source, rather than salvaging after the fact.
+    if response_schema is not None:
+        generation_config["response_mime_type"] = "application/json"
+        generation_config["response_schema"] = response_schema
+
     body = {
         "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"maxOutputTokens": max_tokens, "temperature": 0.3},
+        "generationConfig": generation_config,
     }
     resp = requests.post(
         url,
@@ -96,14 +114,19 @@ def _call_gemini_model(config, model: str, prompt: str, max_tokens: int) -> str:
     return resp.json()["candidates"][0]["content"]["parts"][0]["text"]
 
 
-def _call_ai(config, prompt: str, max_tokens: int = 400) -> str:
+def _call_ai(config, prompt: str, max_tokens: int = 400, response_schema: dict = None,
+             temperature: float = 0.3) -> str:
+    """temperature and response_schema only affect the Gemini path.
+    watsonx.ai already uses decoding_method='greedy' in _call_watsonx(),
+    which is deterministic by construction (the watsonx equivalent of
+    temperature=0) - no change needed there for the consistency fix."""
     if is_watsonx_configured(config):
         try:
             return _call_watsonx(config, prompt, max_tokens)
         except Exception:
             if not is_gemini_configured(config):
                 raise
-    return _call_gemini(config, prompt, max_tokens)
+    return _call_gemini(config, prompt, max_tokens, response_schema, temperature)
 
 
 def _salvage(text: str, open_char: str, close_char: str):
@@ -154,7 +177,12 @@ def _harvest_quoted_strings(text: str, min_len: int = 2, max_len: int = 80):
     regardless of what (if any) punctuation surrounds them. An unbalanced
     quote count (a missing opening or closing quote somewhere in the
     response) can shift the pairing and produce junk fragments like a bare
-    comma - those are filtered out by requiring real letters in the result."""
+    comma - those are filtered out by requiring real letters in the result.
+
+    Kept as a defense-in-depth fallback for the watsonx.ai path, which has
+    no structured-output equivalent to Gemini's response_schema. On the
+    Gemini path this function should now rarely if ever be needed, since
+    response_schema constrains the model's output directly."""
     items = re.findall(r'"([^"\n]{%d,%d})"' % (min_len, max_len), text)
     seen = set()
     result = []
@@ -165,6 +193,54 @@ def _harvest_quoted_strings(text: str, min_len: int = 2, max_len: int = 80):
             seen.add(key)
             result.append(item)
     return result
+
+
+# ---------------------------------------------------------------------------
+# Structured-output schemas (Gemini path only - see _call_gemini_model).
+# Each shape mirrors exactly what the corresponding prompt asks for, so the
+# API itself rejects any response that doesn't match rather than relying on
+# the model choosing to follow the text instructions.
+# ---------------------------------------------------------------------------
+_SKILLS_ARRAY_SCHEMA = {
+    "type": "array",
+    "items": {"type": "string"},
+}
+
+_DECODE_JOB_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "normalized_role": {"type": "string"},
+        "required_skills": {"type": "array", "items": {"type": "string"}},
+        "plain_explanation": {"type": "string"},
+    },
+    "required": ["normalized_role", "required_skills", "plain_explanation"],
+}
+
+_ROLE_SUGGESTIONS_SCHEMA = {
+    "type": "array",
+    "items": {
+        "type": "object",
+        "properties": {
+            "role": {"type": "string"},
+            "required_skills": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["role", "required_skills"],
+    },
+}
+
+# Shared instruction injected into every prompt that produces a skill list
+# (resume extraction AND job decoding). This is the direct fix for the
+# compound-skill bug: before this, the two prompts had no shared rule about
+# granularity, so the same underlying skill could come back as one combined
+# phrase from one call and as separate atomic items from the other, which
+# broke exact/alias matching between them (see skill_matching.py's
+# compound-phrase fix, which remains in place as a second line of defense).
+_SKILL_GRANULARITY_RULE = (
+    "Always list each skill as one atomic, standalone item. If the source text "
+    "groups two distinct skills together (for example 'Patient Assessment & Care "
+    "Planning'), split them into two separate array items. Never combine two "
+    "distinct skills into one string using '&', '/', or 'and'. "
+)
 
 
 def _extract_json(text: str):
@@ -207,13 +283,23 @@ def extract_skills_from_text(config, resume_text: str) -> list:
             prompt = (
                 "Extract a flat JSON array of professional skills (tools, languages, "
                 "frameworks, soft skills) mentioned in this resume text. "
+                + _SKILL_GRANULARITY_RULE +
+                "Where a skill matches one of these common industry terms, use the exact "
+                "wording from this list rather than inventing your own phrasing: "
+                f"{', '.join(_COMMON_SKILLS_TITLED)}. "
+                "For skills not on this list, use standard, widely-recognized industry "
+                "terminology. "
                 "Respond with ONLY a single-line, compact JSON array of strings, starting with "
                 "[ and ending with ] - for example [\"Python\",\"SQL\",\"Communication\"]. "
                 "Do not use bullet points, dashes, or numbered lists. No markdown, no line "
                 "breaks, no explanation, nothing before or after the array.\n\nResume:\n"
                 f"{resume_text[:4000]}"
             )
-            raw = _call_ai(config, prompt, max_tokens=600)
+            # temperature=0: this is a factual extraction task, not a creative
+            # one - we want the most consistent, repeatable reading of the
+            # resume, not stylistic variation between calls.
+            raw = _call_ai(config, prompt, max_tokens=600,
+                            response_schema=_SKILLS_ARRAY_SCHEMA, temperature=0)
             skills = _extract_json_array(raw)
             if isinstance(skills, list):
                 return [str(s).strip() for s in skills if str(s).strip()][:40]
@@ -231,10 +317,16 @@ def decode_job_title(config, job_title: str, job_description: str) -> dict:
                 "You decode confusing or inflated job titles for job seekers. "
                 "Given a job title and description, respond with ONLY this compact, single-line "
                 'JSON shape (no markdown, no line breaks): {"normalized_role": "...", '
-                '"required_skills": ["...", "..."], "plain_explanation": "one or two sentences max"}\n\n'
-                f"Job title: {job_title}\nJob description: {job_description[:3000]}"
+                '"required_skills": ["...", "..."], "plain_explanation": "one or two sentences max"} '
+                + _SKILL_GRANULARITY_RULE +
+                f"\n\nJob title: {job_title}\nJob description: {job_description[:3000]}"
             )
-            raw = _call_ai(config, prompt, max_tokens=900)
+            # temperature=0: the required-skills list should be the same,
+            # reproducible reading of the description every time - it feeds
+            # directly into match scoring, so it needs to be as deterministic
+            # as the score itself, not creatively varied between calls.
+            raw = _call_ai(config, prompt, max_tokens=900,
+                            response_schema=_DECODE_JOB_SCHEMA, temperature=0)
             parsed = _extract_json(raw)
             if parsed and "normalized_role" in parsed:
                 parsed.setdefault("plain_explanation", "")
@@ -260,6 +352,12 @@ def analyze_match(config, user_skills: list, normalized_role: str, required_skil
                 f"Missing: {', '.join(missing[:10]) or 'nothing significant'}. "
                 "Respond with ONLY the sentence, no preamble."
             )
+            # temperature stays at the default (0.3) here deliberately - this
+            # is the one AI call in the app that produces user-facing prose
+            # rather than structured data the app logic depends on, so a
+            # little natural variation between calls is fine and even
+            # desirable. The match_percentage itself is never touched here -
+            # it's already fully deterministic from _score_match() above.
             raw = _call_ai(config, prompt, max_tokens=80).strip()
             candidate = raw.split("\n")[0].strip().strip('"')
             if _looks_like_valid_reason(candidate, missing):
@@ -287,10 +385,19 @@ def suggest_roles_for_skills(config, user_skills: list) -> list:
                 "Suggest 5 real-world job roles (from ANY industry - not just tech - "
                 "e.g. could be marketing, healthcare, finance, education, sales, design, etc., "
                 "whichever genuinely fit) that this skillset suits well. "
+                + _SKILL_GRANULARITY_RULE +
                 "Respond with ONLY a compact, single-line JSON array, no markdown, no line breaks, "
                 'no preamble, in this exact shape: [{"role": "...", "required_skills": ["...", "..."]}, ...]'
             )
-            raw = _call_ai(config, prompt, max_tokens=700)
+            # temperature=0.2 (not 0): unlike extraction/decoding, this task
+            # asks the model to genuinely generate candidate roles rather than
+            # read facts off a fixed source text, so a small amount of
+            # variation is acceptable - but it's kept low, not the default
+            # 0.3, since the required_skills it invents still feed directly
+            # into deterministic scoring below and shouldn't swing wildly
+            # between calls for the same skill set.
+            raw = _call_ai(config, prompt, max_tokens=700,
+                            response_schema=_ROLE_SUGGESTIONS_SCHEMA, temperature=0.2)
             roles = _extract_json_array(raw)
             if isinstance(roles, list):
                 scored = []
