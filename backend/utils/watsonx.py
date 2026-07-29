@@ -146,6 +146,27 @@ def _salvage(text: str, open_char: str, close_char: str):
         return None
 
 
+def _harvest_quoted_strings(text: str, min_len: int = 2, max_len: int = 80):
+    """Last-resort recovery for array-shaped responses where the model
+    dropped the brackets entirely - e.g. returned a bulleted list like
+    '- "Patient Assessment"\\n- "Care Planning"' instead of a JSON array.
+    Pulls every quoted substring out and treats each as one list item,
+    regardless of what (if any) punctuation surrounds them. An unbalanced
+    quote count (a missing opening or closing quote somewhere in the
+    response) can shift the pairing and produce junk fragments like a bare
+    comma - those are filtered out by requiring real letters in the result."""
+    items = re.findall(r'"([^"\n]{%d,%d})"' % (min_len, max_len), text)
+    seen = set()
+    result = []
+    for item in items:
+        item = item.strip(" ,;:-\u2022").strip()
+        key = item.lower()
+        if item and key not in seen and re.search(r"[A-Za-z]{2,}", item):
+            seen.add(key)
+            result.append(item)
+    return result
+
+
 def _extract_json(text: str):
     match = re.search(r"\{.*\}", text, re.DOTALL)
     if match:
@@ -163,7 +184,11 @@ def _extract_json_array(text: str):
             return json.loads(match.group(0))
         except json.JSONDecodeError:
             pass
-    return _salvage(text, "[", "]")
+    salvaged = _salvage(text, "[", "]")
+    if salvaged is not None:
+        return salvaged
+    harvested = _harvest_quoted_strings(text)
+    return harvested if harvested else None
 
 
 def _looks_like_valid_reason(text: str, missing_skills: list) -> bool:
@@ -182,8 +207,10 @@ def extract_skills_from_text(config, resume_text: str) -> list:
             prompt = (
                 "Extract a flat JSON array of professional skills (tools, languages, "
                 "frameworks, soft skills) mentioned in this resume text. "
-                "Respond with ONLY a single-line, compact JSON array of strings (no markdown, "
-                "no line breaks, no pretty-printing, nothing else).\n\nResume:\n"
+                "Respond with ONLY a single-line, compact JSON array of strings, starting with "
+                "[ and ending with ] - for example [\"Python\",\"SQL\",\"Communication\"]. "
+                "Do not use bullet points, dashes, or numbered lists. No markdown, no line "
+                "breaks, no explanation, nothing before or after the array.\n\nResume:\n"
                 f"{resume_text[:4000]}"
             )
             raw = _call_ai(config, prompt, max_tokens=600)
