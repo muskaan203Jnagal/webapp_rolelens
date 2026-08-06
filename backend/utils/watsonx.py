@@ -82,7 +82,8 @@ def _call_gemini(config, prompt: str, max_tokens: int = 400, response_schema: di
 
 
 def _call_gemini_model(config, model: str, prompt: str, max_tokens: int,
-                        response_schema: dict = None, temperature: float = 0.3) -> str:
+                        response_schema: dict = None, temperature: float = 0.3,
+                        _disable_thinking: bool = True) -> str:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
     generation_config = {
@@ -90,15 +91,19 @@ def _call_gemini_model(config, model: str, prompt: str, max_tokens: int,
         "temperature": temperature,
     }
 
-    # Structured output: instead of only *asking* the model to return JSON
-    # (which it can and does ignore under load - see the bulleted-list bug in
-    # watsonx_patch_notes.py), response_schema makes the Gemini API itself
-    # constrain generation to valid JSON matching this exact shape. This
-    # removes an entire class of "model ignored formatting instructions"
-    # failures at the source, rather than salvaging after the fact.
     if response_schema is not None:
         generation_config["response_mime_type"] = "application/json"
         generation_config["response_schema"] = response_schema
+
+    if _disable_thinking:
+        # Gemini 2.5+ models "think" before answering, and those internal
+        # reasoning tokens are billed against maxOutputTokens - on a short
+        # budget this can silently consume the whole thing, leaving a
+        # response with finishReason=MAX_TOKENS and no visible text at all
+        # (a confirmed, widely-reported Gemini API behavior). Not every
+        # model/version accepts this field though - some reject it outright
+        # with a 400, which is handled below by retrying once without it.
+        generation_config["thinkingConfig"] = {"thinkingBudget": 0}
 
     body = {
         "contents": [{"parts": [{"text": prompt}]}],
@@ -110,8 +115,32 @@ def _call_gemini_model(config, model: str, prompt: str, max_tokens: int,
         json=body,
         timeout=20,
     )
+
+    if resp.status_code == 400 and _disable_thinking:
+        # This specific model/version doesn't accept thinkingConfig at all -
+        # retry once without it rather than failing the whole request over a
+        # parameter this model doesn't support.
+        log.warning(
+            "Gemini rejected thinkingConfig for model %r (likely unsupported on this version), "
+            "retrying without it. Response: %s", model, resp.text[:300],
+        )
+        return _call_gemini_model(config, model, prompt, max_tokens, response_schema, temperature,
+                                   _disable_thinking=False)
+
     resp.raise_for_status()
-    return resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+    data = resp.json()
+
+    candidates = data.get("candidates") or []
+    if not candidates:
+        block_reason = data.get("promptFeedback", {}).get("blockReason", "no candidates returned")
+        raise RuntimeError(f"Gemini returned no usable response ({block_reason})")
+
+    candidate = candidates[0]
+    parts = candidate.get("content", {}).get("parts")
+    if not parts:
+        raise RuntimeError(f"Gemini returned empty content (finishReason={candidate.get('finishReason')})")
+
+    return parts[0].get("text", "")
 
 
 def _call_ai(config, prompt: str, max_tokens: int = 400, response_schema: dict = None,
@@ -358,7 +387,7 @@ def analyze_match(config, user_skills: list, normalized_role: str, required_skil
             # little natural variation between calls is fine and even
             # desirable. The match_percentage itself is never touched here -
             # it's already fully deterministic from _score_match() above.
-            raw = _call_ai(config, prompt, max_tokens=80).strip()
+            raw = _call_ai(config, prompt, max_tokens=120).strip()
             candidate = raw.split("\n")[0].strip().strip('"')
             if _looks_like_valid_reason(candidate, missing):
                 reason = candidate
